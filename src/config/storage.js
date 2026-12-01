@@ -39,10 +39,18 @@ function getImageUrl(folder, filename) {
   }
 
   const port = process.env.PORT || 5000;
-  const fallbackHost = process.env.NODE_ENV === 'production'
+  const rawAppUrl = (process.env.APP_URL || '').trim();
+  const isHostedProd =
+    process.env.RENDER === 'true' ||
+    Boolean(process.env.RENDER_EXTERNAL_URL) ||
+    process.env.NODE_ENV === 'production';
+  const validAppUrl = rawAppUrl && !(isHostedProd && /localhost|127\.0\.0\.1/i.test(rawAppUrl))
+    ? rawAppUrl
+    : '';
+  const fallbackHost = isHostedProd
     ? 'https://innmotek-backend.onrender.com'
     : `http://localhost:${port}`;
-  const host = (process.env.APP_URL || process.env.RENDER_EXTERNAL_URL || fallbackHost).replace(/\/+$/, '');
+  const host = (validAppUrl || process.env.RENDER_EXTERNAL_URL || fallbackHost).replace(/\/+$/, '');
 
   // Rewrite raw Supabase URLs or existing /api/media/ URLs to canonical proxy route
   if (cleanFilename.includes('supabase.co') || cleanFilename.includes('/api/media/')) {
