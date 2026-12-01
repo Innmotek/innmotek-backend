@@ -12,7 +12,7 @@
 
 const db = require('../../config/database');
 const { getImageUrl } = require('../../config/storage');
-const { processBase64Webp } = require('../../helpers/upload.helper');
+const { processBase64Webp, deleteFromStorage } = require('../../helpers/upload.helper');
 const { sendSuccess, sendError } = require('../../helpers/response.helper');
 const crypto = require('crypto');
 
@@ -60,7 +60,8 @@ class TestimonialAdminController {
 
       let filename = null;
       if (image_base64) {
-        filename = await processBase64Webp(image_base64, 'testimonials');
+        const processed = await processBase64Webp(image_base64, 'testimonials');
+        if (processed) filename = processed.filename;
       }
 
       const newTestimonial = db.table('testimonials').insert({
@@ -101,7 +102,13 @@ class TestimonialAdminController {
 
       let filename = existing.image;
       if (image_base64) {
-        filename = await processBase64Webp(image_base64, 'testimonials');
+        const processed = await processBase64Webp(image_base64, 'testimonials');
+        if (processed) {
+          if (existing.image && existing.image !== processed.filename) {
+            deleteFromStorage('testimonials', existing.image);
+          }
+          filename = processed.filename;
+        }
       }
 
       const updated = db.table('testimonials').update(id, {
@@ -128,6 +135,10 @@ class TestimonialAdminController {
       const id = req.params.id;
       const existing = db.table('testimonials').find(id);
       if (!existing) return sendError(res, 'Testimonial not found', 404);
+
+      if (existing.image) {
+        deleteFromStorage('testimonials', existing.image);
+      }
 
       db.table('testimonials').delete(id);
       return sendSuccess(res, 'message', 'Testimonial deleted successfully');

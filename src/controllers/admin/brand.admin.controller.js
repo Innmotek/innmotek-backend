@@ -12,7 +12,7 @@
 
 const db = require('../../config/database');
 const { getImageUrl } = require('../../config/storage');
-const { processBase64Webp } = require('../../helpers/upload.helper');
+const { processBase64Webp, deleteFromStorage } = require('../../helpers/upload.helper');
 const { sendSuccess, sendError } = require('../../helpers/response.helper');
 const { slugify } = require('../../helpers/slug.helper');
 
@@ -51,7 +51,8 @@ class BrandAdminController {
 
       let filename = null;
       if (image_base64) {
-        filename = await processBase64Webp(image_base64, 'brands');
+        const processed = await processBase64Webp(image_base64, 'brands');
+        if (processed) filename = processed.filename;
       }
 
       const generatedSlug = slug
@@ -85,7 +86,13 @@ class BrandAdminController {
 
       let filename = existing.image;
       if (image_base64) {
-        filename = await processBase64Webp(image_base64, 'brands');
+        const processed = await processBase64Webp(image_base64, 'brands');
+        if (processed) {
+          if (existing.image && existing.image !== processed.filename) {
+            deleteFromStorage('brands', existing.image);
+          }
+          filename = processed.filename;
+        }
       }
 
       const updatedSlug = slug !== undefined
@@ -114,6 +121,10 @@ class BrandAdminController {
       const id = req.params.id;
       const existing = db.table('brands').find(id);
       if (!existing) return sendError(res, 'Brand not found', 404);
+
+      if (existing.image) {
+        deleteFromStorage('brands', existing.image);
+      }
 
       db.table('brands').delete(id);
       return sendSuccess(res, 'message', 'Brand deleted successfully');

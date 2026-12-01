@@ -12,7 +12,7 @@
 
 const db = require('../../config/database');
 const { getImageUrl } = require('../../config/storage');
-const { processBase64Webp } = require('../../helpers/upload.helper');
+const { processBase64Webp, deleteFromStorage } = require('../../helpers/upload.helper');
 const { sendSuccess, sendError } = require('../../helpers/response.helper');
 const crypto = require('crypto');
 
@@ -124,7 +124,8 @@ class BannerAdminController {
 
       let filename = null;
       if (image_base64) {
-        filename = await processBase64Webp(image_base64, 'banners');
+        const processed = await processBase64Webp(image_base64, 'banners');
+        if (processed) filename = processed.filename;
       }
 
       const newBanner = db.table('banners').insert({
@@ -164,7 +165,13 @@ class BannerAdminController {
       const { title, url, description, type, order, status, image_base64, media_type, video_url, animation_type, page_placement } = req.body;
       let filename = existing.image;
       if (image_base64) {
-        filename = await processBase64Webp(image_base64, 'banners');
+        const processed = await processBase64Webp(image_base64, 'banners');
+        if (processed) {
+          if (existing.image && existing.image !== processed.filename) {
+            deleteFromStorage('banners', existing.image);
+          }
+          filename = processed.filename;
+        }
       }
 
       const updated = db.table('banners').update(id, {
@@ -199,6 +206,10 @@ class BannerAdminController {
       const id = req.params.id;
       const existing = db.table('banners').find(id);
       if (!existing) return sendError(res, 'Banner not found', 404);
+
+      if (existing.image) {
+        deleteFromStorage('banners', existing.image);
+      }
 
       db.table('banners').delete(id);
       return sendSuccess(res, 'message', 'Banner deleted successfully');

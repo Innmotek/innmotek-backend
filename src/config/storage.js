@@ -14,24 +14,46 @@ require('dotenv').config();
  * @returns {string|null} Full cached proxy image URL or null if filename is empty
  */
 function getImageUrl(folder, filename) {
-  if (!filename || typeof filename !== 'string' || filename.trim() === '') {
+  if (!filename) {
     return null;
   }
-  
-  let cleanFilename = filename.trim();
 
-  // Rewrite raw Supabase URLs to cached proxy route
-  if (cleanFilename.includes('supabase.co')) {
-    cleanFilename = cleanFilename.split('/').pop().split('?')[0];
+  // Defensively handle accidentally serialized objects { filename, url }
+  let raw = filename;
+  if (typeof raw === 'object') {
+    raw = raw.filename || raw.url || '';
+  }
+  if (typeof raw !== 'string' || raw.trim() === '' || raw.trim() === '[object Object]') {
+    return null;
   }
 
-  // If already an external absolute URL (non-supabase), return as-is
-  if (cleanFilename.startsWith('http://') || cleanFilename.startsWith('https://')) {
-    return cleanFilename;
+  let cleanFilename = raw.trim();
+
+  // Handle legacy stringified JSON object if stored in DB
+  if (cleanFilename.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(cleanFilename);
+      cleanFilename = (parsed.filename || parsed.url || '').trim();
+      if (!cleanFilename) return null;
+    } catch {}
   }
 
   const port = process.env.PORT || 5000;
-  const host = (process.env.APP_URL || `http://localhost:${port}`).replace(/\/+$/, '');
+  const fallbackHost = process.env.NODE_ENV === 'production'
+    ? 'https://innmotek-backend.onrender.com'
+    : `http://localhost:${port}`;
+  const host = (process.env.APP_URL || process.env.RENDER_EXTERNAL_URL || fallbackHost).replace(/\/+$/, '');
+
+  // Rewrite raw Supabase URLs or existing /api/media/ URLs to canonical proxy route
+  if (cleanFilename.includes('supabase.co') || cleanFilename.includes('/api/media/')) {
+    cleanFilename = cleanFilename.split('/').pop().split('?')[0];
+  }
+
+  // If already an external absolute URL (non-supabase, non-localhost), return as-is
+  if ((cleanFilename.startsWith('http://') || cleanFilename.startsWith('https://')) && !cleanFilename.includes('localhost:')) {
+    return cleanFilename;
+  }
+
   return `${host}/api/media/${folder}/${cleanFilename}`;
 }
 

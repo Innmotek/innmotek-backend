@@ -21,7 +21,7 @@
 const db = require('../../config/database');
 const { getImageUrl } = require('../../config/storage');
 const { sendSuccess, sendError } = require('../../helpers/response.helper');
-const { processBase64Webp, processBase64Document, deleteFromStorage } = require('../../helpers/upload.helper');
+const { processBase64Webp, processBase64Document, deleteFromStorage, extractFilenamesFromDownload } = require('../../helpers/upload.helper');
 
 /**
  * Generate URL-friendly slug from string.
@@ -304,10 +304,17 @@ async function update(req, res) {
       }
     }
 
-    // 2. Process downloadable brochures/specifications if supplied
+    // 2. Process downloadable brochures/specifications if supplied & delete superseded PDFs
     let finalDownload = undefined;
     if (download !== undefined || downloads !== undefined) {
       finalDownload = await parseAndProcessDownloads(download, downloads);
+      const oldDocs = extractFilenamesFromDownload(existing.download);
+      const newDocs = new Set(extractFilenamesFromDownload(finalDownload));
+      oldDocs.forEach(oldDoc => {
+        if (!newDocs.has(oldDoc)) {
+          deleteFromStorage('catalogues', oldDoc);
+        }
+      });
     }
 
     // 3. Update product master
@@ -389,6 +396,12 @@ function destroy(req, res) {
 
     if (existing.image) {
       deleteFromStorage('products', existing.image);
+    }
+
+    if (existing.download) {
+      extractFilenamesFromDownload(existing.download).forEach(docFile => {
+        deleteFromStorage('catalogues', docFile);
+      });
     }
 
     // Also remove associated gallery images

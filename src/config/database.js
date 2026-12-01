@@ -16,11 +16,12 @@ const fs = require('fs');
 const path = require('path');
 
 class TableRepository {
-  constructor(name, rows = [], pool = null, allowedColumns = []) {
+  constructor(name, rows = [], pool = null, allowedColumns = [], onMutate = null) {
     this.name = name;
     this.rows = rows;
     this.pool = pool;
     this.allowedColumns = allowedColumns;
+    this.onMutate = onMutate;
   }
 
   query() {
@@ -75,6 +76,7 @@ class TableRepository {
 
     // Update in-memory
     this.rows.push(newRecord);
+    if (this.onMutate) this.onMutate(this.name);
 
     // Persist asynchronously to Supabase PostgreSQL
     if (this.pool) {
@@ -123,6 +125,7 @@ class TableRepository {
     }
 
     Object.assign(record, data, { updated_at: new Date().toISOString() });
+    if (this.onMutate) this.onMutate(this.name);
 
     // Persist to Supabase PostgreSQL
     if (this.pool) {
@@ -155,6 +158,7 @@ class TableRepository {
     const index = this.rows.findIndex(r => r.id === numId || String(r.id) === String(id));
     if (index === -1) return false;
     this.rows.splice(index, 1);
+    if (this.onMutate) this.onMutate(this.name);
 
     // Persist to Supabase PostgreSQL
     if (this.pool) {
@@ -328,8 +332,9 @@ class Database {
         });
         this.isSupabaseConnected = true;
         this.loadFromSupabaseSync();
-        this.startPeriodicSync(30000);
-        console.log('[DB] Connected to Supabase PostgreSQL (Live Direct Sync Active).');
+        // Safety-net sync every 30 minutes (instead of 30 seconds) to prevent 1+ GB/day DB egress
+        this.startPeriodicSync(30 * 60 * 1000);
+        console.log('[DB] Connected to Supabase PostgreSQL (Live Sync Active - Low Egress Mode).');
         return;
       } catch (err) {
         console.error('[DB] Failed to connect to Supabase PostgreSQL, falling back to local dump:', err.message);
@@ -338,12 +343,16 @@ class Database {
     this.loadSqlDump();
   }
 
+  markSynced(tableName) {
+    this.lastSyncTimes[tableName] = Date.now();
+  }
+
   /**
    * Sync a specific table directly from live PostgreSQL pool.
-   * Debounced with maxAgeMs (default: 3000ms = 3 seconds).
+   * Debounced with maxAgeMs (default: 5 minutes) to minimize DB egress.
    * Concurrent requests for the same table share the in-flight promise.
    */
-  async syncTable(tableName, maxAgeMs = 3000) {
+  async syncTable(tableName, maxAgeMs = 300000) {
     if (!this.pool) return;
     const now = Date.now();
     const lastSync = this.lastSyncTimes[tableName] || 0;
@@ -362,7 +371,7 @@ class Database {
           this.tables[tableName].rows = res.rows;
         } else {
           const allowedCols = this.tableColumns[tableName] || (res.rows[0] ? Object.keys(res.rows[0]) : []);
-          this.tables[tableName] = new TableRepository(tableName, res.rows, this.pool, allowedCols);
+          this.tables[tableName] = new TableRepository(tableName, res.rows, this.pool, allowedCols, (t) => this.markSynced(t));
         }
 
         if (tableName === 'categories') {
@@ -386,7 +395,7 @@ class Database {
   /**
    * Sync multiple tables in parallel from live PostgreSQL.
    */
-  async syncTables(tableNames = [], maxAgeMs = 3000) {
+  async syncTables(tableNames = [], maxAgeMs = 300000) {
     if (!Array.isArray(tableNames) || tableNames.length === 0) return;
     await Promise.all(tableNames.map(t => this.syncTable(t, maxAgeMs)));
   }
@@ -407,7 +416,7 @@ class Database {
   /**
    * Background periodic sync interval as an autonomous safety net.
    */
-  startPeriodicSync(intervalMs = 30000) {
+  startPeriodicSync(intervalMs = 30 * 60 * 1000) {
     if (this.syncTimer) clearInterval(this.syncTimer);
     this.syncTimer = setInterval(() => {
       this.refreshAllAsync().catch(err => {
@@ -433,7 +442,7 @@ class Database {
 
       for (const [table, rows] of Object.entries(allData)) {
         const allowedCols = this.tableColumns[table] || [];
-        this.tables[table] = new TableRepository(table, rows, this.pool, allowedCols);
+        this.tables[table] = new TableRepository(table, rows, this.pool, allowedCols, (t) => this.markSynced(t));
         this.lastSyncTimes[table] = Date.now();
       }
 
@@ -487,7 +496,7 @@ class Database {
   table(name) {
     if (!this.tables[name]) {
       const allowedCols = this.tableColumns[name] || [];
-      this.tables[name] = new TableRepository(name, [], this.pool, allowedCols);
+      this.tables[name] = new TableRepository(name, [], this.pool, allowedCols, (t) => this.markSynced(t));
     }
     return this.tables[name];
   }

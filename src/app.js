@@ -51,8 +51,8 @@ const loginLimiter = rateLimit({
 // Apply rate limiter specifically to auth login endpoint
 app.use('/api/auth/login', loginLimiter);
 
-app.use(express.json({ limit: '50mb' }));
-app.use(express.urlencoded({ extended: true, limit: '50mb' }));
+app.use(express.json({ limit: '15mb' }));
+app.use(express.urlencoded({ extended: true, limit: '15mb' }));
 
 // Serve static images from local reference assets directory
 const localImageDir = path.resolve(__dirname, '../../innotek-backend-OLD/public/frontend/images');
@@ -202,36 +202,40 @@ app.get('/', (req, res) => {
 </html>`);
 });
 
-// Direct Live Database Sync Middleware (Option A)
-// Ensures any data added or modified in Supabase PostgreSQL is immediately synced before controller executes
+// Low-Egress Live Database Sync Middleware
+// Syncs tables on GET requests with a 5-minute TTL (skipped for /media & /health).
+// Admin mutations update in-memory immediately and persist asynchronously to Postgres.
 app.use('/api', async (req, res, next) => {
-  const path = req.path.toLowerCase();
+  if (req.method !== 'GET') return next();
+  const reqPath = req.path.toLowerCase();
+  if (reqPath.startsWith('/media') || reqPath.startsWith('/health')) return next();
+
   const tables = [];
 
-  if (path.startsWith('/products') || path.startsWith('/category') || path.startsWith('/featured')) {
+  if (reqPath.startsWith('/products') || reqPath.startsWith('/category') || reqPath.startsWith('/featured')) {
     tables.push('products', 'categories', 'images');
-  } else if (path.startsWith('/banners') || path.startsWith('/hero-config')) {
+  } else if (reqPath.startsWith('/banners') || reqPath.startsWith('/hero-config')) {
     tables.push('banners', 'hero_settings');
-  } else if (path.startsWith('/blogs')) {
+  } else if (reqPath.startsWith('/blogs')) {
     tables.push('blogs', 'blog_categories');
-  } else if (path.startsWith('/projects')) {
+  } else if (reqPath.startsWith('/projects')) {
     tables.push('projects', 'project_images');
-  } else if (path.startsWith('/services')) {
+  } else if (reqPath.startsWith('/services')) {
     tables.push('services');
-  } else if (path.startsWith('/testimonials')) {
+  } else if (reqPath.startsWith('/testimonials')) {
     tables.push('testimonials');
-  } else if (path.startsWith('/brands')) {
+  } else if (reqPath.startsWith('/brands')) {
     tables.push('brands');
-  } else if (path.startsWith('/faqs')) {
+  } else if (reqPath.startsWith('/faqs')) {
     tables.push('faqs', 'faq_types');
-  } else if (path.startsWith('/pages')) {
+  } else if (reqPath.startsWith('/pages')) {
     tables.push('pages');
-  } else if (path.startsWith('/admin')) {
+  } else if (reqPath.startsWith('/admin')) {
     tables.push('products', 'categories', 'banners', 'blogs', 'projects', 'services', 'testimonials', 'brands', 'faqs', 'pages', 'images', 'catalogues');
   }
 
   if (tables.length > 0) {
-    await db.syncTables(tables, 3000);
+    await db.syncTables(tables, 5 * 60 * 1000);
   }
 
   next();

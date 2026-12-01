@@ -129,7 +129,8 @@ function show(req, res) {
  */
 async function store(req, res) {
   try {
-    const { title, slug, parent_id, description, status, featured, image_base64, seo_title, seo_keyword, seo_description } = req.body;
+    const { title, slug, parent_id, parent_category, description, status, featured, image_base64, seo_title, seo_keyword, seo_description } = req.body;
+    const rawParent = parent_category !== undefined ? parent_category : parent_id;
 
     if (!title) {
       return sendError(res, 'Category title is required', 422);
@@ -147,8 +148,8 @@ async function store(req, res) {
     const newCategory = db.table('categories').insert({
       title: title.trim(),
       slug: cleanSlug,
-      parent_category: parent_id ? String(parent_id) : null,
-      parent_id: parent_id ? Number(parent_id) : null,
+      parent_category: rawParent ? String(rawParent) : null,
+      parent_id: rawParent ? Number(rawParent) : null,
       description: description || null,
       image: imageName,
       status: status !== undefined ? Number(status) : 1,
@@ -181,7 +182,8 @@ async function update(req, res) {
       return sendError(res, 'Category not found', 404);
     }
 
-    const { title, slug, parent_id, description, status, featured, image_base64, seo_title, seo_keyword, seo_description } = req.body;
+    const { title, slug, parent_id, parent_category, description, status, featured, image_base64, seo_title, seo_keyword, seo_description } = req.body;
+    const incomingParent = parent_category !== undefined ? parent_category : parent_id;
 
     let imageName = existing.image;
     if (image_base64) {
@@ -198,8 +200,8 @@ async function update(req, res) {
       ? existing.parent_category
       : existing.parent_id;
 
-    const resolvedParentId = parent_id !== undefined
-      ? (parent_id ? String(parent_id) : null)
+    const resolvedParentId = incomingParent !== undefined
+      ? (incomingParent ? String(incomingParent) : null)
       : (effectiveExistingParent ? String(effectiveExistingParent) : null);
 
     const updated = db.table('categories').update(id, {

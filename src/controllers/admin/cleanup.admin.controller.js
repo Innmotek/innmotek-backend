@@ -8,6 +8,7 @@
 
 const db = require('../../config/database');
 const { sendSuccess, sendError } = require('../../helpers/response.helper');
+const { deleteFromStorage, extractFilenamesFromDownload } = require('../../helpers/upload.helper');
 
 const MODULE_DEFINITIONS = [
   {
@@ -204,6 +205,34 @@ function destroyBulk(req, res) {
 
     for (const item of items) {
       if (!item.table || !item.id) continue;
+      const existing = db.table(item.table).find(item.id);
+      if (existing) {
+        if (existing.image) {
+          deleteFromStorage(item.table, existing.image);
+        }
+        if (existing.icon) {
+          deleteFromStorage(item.table, existing.icon);
+        }
+        if (existing.download) {
+          extractFilenamesFromDownload(existing.download).forEach(docFile => {
+            deleteFromStorage('catalogues', docFile);
+          });
+        }
+        if (item.table === 'products') {
+          const gallery = db.table('images').where('product_id', item.id).get();
+          gallery.forEach(img => {
+            if (img.filename) deleteFromStorage('products', img.filename);
+            db.table('images').delete(img.id);
+          });
+        } else if (item.table === 'projects') {
+          const projGallery = db.table('project_images').where('project_id', item.id).get();
+          projGallery.forEach(img => {
+            if (img.filename) deleteFromStorage('projects', img.filename);
+            db.table('project_images').delete(img.id);
+          });
+        }
+      }
+
       const success = db.table(item.table).delete(item.id);
       if (success) {
         deleted.push({ table: item.table, id: item.id });

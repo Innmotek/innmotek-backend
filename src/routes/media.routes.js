@@ -50,33 +50,76 @@ function generateETag(buffer) {
   return `"${buffer.length.toString(16)}-${hash.substring(0, 16)}"`;
 }
 
-function getFromDiskCache(filename) {
-  const cachePath = path.join(CACHE_DIR, filename);
-  if (fs.existsSync(cachePath)) {
+const missingAssetCache = new Map();
+const MISSING_TTL_MS = 5 * 60 * 1000;
+
+function sanitizeSegment(seg) {
+  return String(seg || '').replace(/[^a-zA-Z0-9._-]/g, '');
+}
+
+function getCacheFilePath(bucket, filename) {
+  const safeBucket = sanitizeSegment(bucket);
+  const safeFile = sanitizeSegment(filename);
+  if (!safeBucket || !safeFile) return null;
+  return path.join(CACHE_DIR, safeBucket, safeFile);
+}
+
+function getFromDiskCache(bucket, filename) {
+  // Check namespaced path first, then legacy flat path
+  const cachePath = getCacheFilePath(bucket, filename);
+  if (cachePath && fs.existsSync(cachePath)) {
     try {
       return fs.readFileSync(cachePath);
-    } catch {
-      return null;
-    }
+    } catch {}
+  }
+  const legacyFlat = path.join(CACHE_DIR, sanitizeSegment(filename));
+  if (fs.existsSync(legacyFlat)) {
+    try {
+      const buf = fs.readFileSync(legacyFlat);
+      saveToDiskCache(bucket, filename, buf);
+      return buf;
+    } catch {}
   }
   return null;
 }
 
-function saveToDiskCache(filename, buffer) {
-  const cachePath = path.join(CACHE_DIR, filename);
+function saveToDiskCache(bucket, filename, buffer) {
+  // Support legacy 2-arg calls (filename, buffer) safely
+  if (Buffer.isBuffer(filename)) {
+    buffer = filename;
+    filename = bucket;
+    bucket = '';
+  }
+  const cachePath = bucket
+    ? getCacheFilePath(bucket, filename)
+    : path.join(CACHE_DIR, sanitizeSegment(filename));
+  if (!cachePath) return;
   try {
+    const dir = path.dirname(cachePath);
+    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(cachePath, buffer);
+    missingAssetCache.delete(`${bucket}/${filename}`);
   } catch (err) {
     console.warn('[InnmotekMedia] Disk cache write failed:', err.message);
   }
 }
 
-function removeFromDiskCache(filename) {
-  const cachePath = path.join(CACHE_DIR, filename);
-  if (fs.existsSync(cachePath)) {
-    try {
-      fs.unlinkSync(cachePath);
-    } catch {}
+function removeFromDiskCache(bucket, filename) {
+  if (!filename) {
+    filename = bucket;
+    bucket = '';
+  }
+  const targets = [path.join(CACHE_DIR, sanitizeSegment(filename))];
+  if (bucket) {
+    const namespaced = getCacheFilePath(bucket, filename);
+    if (namespaced) targets.push(namespaced);
+  }
+  for (const target of targets) {
+    if (fs.existsSync(target)) {
+      try {
+        fs.unlinkSync(target);
+      } catch {}
+    }
   }
 }
 
@@ -102,24 +145,42 @@ function serveMediaResponse(req, res, filename, buffer, cacheHit = false) {
 router.get('/:bucket/:filename', async (req, res) => {
   const { bucket, filename } = req.params;
 
-  if (!filename || filename === 'null' || filename === 'undefined' || filename.includes('..')) {
+  if (
+    !bucket || !filename ||
+    filename === 'null' || filename === 'undefined' ||
+    bucket.includes('..') || filename.includes('..') ||
+    filename === '[object Object]'
+  ) {
     return res.status(404).send('Media not found');
   }
 
   // 1. FAST PATH: Check Render local SSD disk cache
-  const cached = getFromDiskCache(filename);
+  const cached = getFromDiskCache(bucket, filename);
   if (cached) {
     return serveMediaResponse(req, res, filename, cached, true);
   }
 
-  // 2. Fallback check: check local legacy asset path if available
-  const localLegacy = path.resolve(__dirname, '../../../innotek-backend-OLD/public/frontend/images', bucket, filename);
-  if (fs.existsSync(localLegacy)) {
-    try {
-      const buffer = fs.readFileSync(localLegacy);
-      saveToDiskCache(filename, buffer);
-      return serveMediaResponse(req, res, filename, buffer, false);
-    } catch {}
+  // 2. Fallback check: local static assets (frontend/backend bundled images if present)
+  const localCandidates = [
+    path.resolve(__dirname, '../../public/frontend/images', bucket, filename),
+    path.resolve(__dirname, '../../../innmotek-frontend-NEW/public/frontend/images', bucket, filename),
+    path.resolve(__dirname, '../../../innotek-backend-OLD/public/frontend/images', bucket, filename)
+  ];
+  for (const localFile of localCandidates) {
+    if (fs.existsSync(localFile)) {
+      try {
+        const buffer = fs.readFileSync(localFile);
+        saveToDiskCache(bucket, filename, buffer);
+        return serveMediaResponse(req, res, filename, buffer, false);
+      } catch {}
+    }
+  }
+
+  // Negative cache: avoid repeated failed Supabase storage calls for missing assets
+  const cacheKey = `${bucket}/${filename}`;
+  const missTs = missingAssetCache.get(cacheKey);
+  if (missTs && Date.now() - missTs < MISSING_TTL_MS) {
+    return res.status(404).send(`Asset "${filename}" not found in storage.`);
   }
 
   // 3. COLD MISS: Download once from Supabase Storage
@@ -129,20 +190,19 @@ router.get('/:bucket/:filename', async (req, res) => {
   }
 
   try {
-    // Try bucket directly, or main bucket with folder prefix
-    const mainBucket = process.env.SUPABASE_BUCKET || 'innmotek-media';
     let downloadRes = await client.storage.from(bucket).download(filename);
-    if (downloadRes.error || !downloadRes.data) {
-      downloadRes = await client.storage.from(mainBucket).download(`${bucket}/${filename}`);
+    if ((downloadRes.error || !downloadRes.data) && process.env.SUPABASE_BUCKET) {
+      downloadRes = await client.storage.from(process.env.SUPABASE_BUCKET).download(`${bucket}/${filename}`);
     }
 
     if (downloadRes.error || !downloadRes.data) {
+      missingAssetCache.set(cacheKey, Date.now());
       return res.status(404).send(`Asset "${filename}" not found in storage.`);
     }
 
     const arrayBuffer = await downloadRes.data.arrayBuffer();
     const buffer = Buffer.from(arrayBuffer);
-    saveToDiskCache(filename, buffer);
+    saveToDiskCache(bucket, filename, buffer);
 
     return serveMediaResponse(req, res, filename, buffer, false);
   } catch (err) {

@@ -49,11 +49,48 @@ function getSupabaseClient() {
   return supabase;
 }
 
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10MB limit
+
+/**
+ * Extract active filenames from a product's download field (JSON array or URL string).
+ */
+function extractFilenamesFromDownload(downloadVal) {
+  if (!downloadVal || typeof downloadVal !== 'string') return [];
+  const trimmed = downloadVal.trim();
+  if (!trimmed) return [];
+  const results = [];
+  if (trimmed.startsWith('[')) {
+    try {
+      const items = JSON.parse(trimmed);
+      if (Array.isArray(items)) {
+        for (const item of items) {
+          const urlOrName = item?.file || item?.url || (typeof item === 'string' ? item : '');
+          if (urlOrName) {
+            const clean = String(urlOrName).split('/').pop().split('?')[0].trim();
+            if (clean) results.push(clean);
+          }
+        }
+        return results;
+      }
+    } catch {}
+  }
+  const clean = trimmed.split('/').pop().split('?')[0].trim();
+  if (clean) results.push(clean);
+  return results;
+}
+
 /**
  * Save image buffer as compressed WEBP with context-aware sizing presets.
  * Immediately pre-caches to Render /tmp/ disk cache to eliminate Supabase egress on read.
  */
 async function processAndSaveWebp(buffer, folder = 'products') {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+    throw new Error('Invalid image buffer');
+  }
+  if (buffer.length > MAX_UPLOAD_BYTES) {
+    throw new Error('Uploaded image exceeds maximum 10MB limit');
+  }
+
   const filename = `${crypto.randomUUID()}.webp`;
   const preset = FOLDER_PRESETS[folder] || FOLDER_PRESETS.products;
 
@@ -70,28 +107,36 @@ async function processAndSaveWebp(buffer, folder = 'products') {
     .toBuffer();
 
   // 1. Immediately pre-cache to Render local SSD disk cache
-  saveToDiskCache(filename, webpBuffer);
+  saveToDiskCache(folder, filename, webpBuffer);
 
   // 2. Also keep local legacy copy if directory exists
   try {
     const targetDir = path.resolve(__dirname, '../../../innotek-backend-OLD/public/frontend/images', folder);
-    if (!fs.existsSync(targetDir)) {
-      fs.mkdirSync(targetDir, { recursive: true });
+    if (fs.existsSync(path.resolve(__dirname, '../../../innotek-backend-OLD'))) {
+      if (!fs.existsSync(targetDir)) {
+        fs.mkdirSync(targetDir, { recursive: true });
+      }
+      fs.writeFileSync(path.join(targetDir, filename), webpBuffer);
     }
-    fs.writeFileSync(path.join(targetDir, filename), webpBuffer);
   } catch {}
 
-  // 3. Upload to Supabase Storage
+  // 3. Upload to Supabase Storage (prefer folder bucket unless SUPABASE_BUCKET is explicitly set)
   const client = getSupabaseClient();
   if (client) {
     try {
-      const mainBucket = process.env.SUPABASE_BUCKET || 'innmotek-media';
-      const { error } = await client.storage.from(mainBucket).upload(`${folder}/${filename}`, webpBuffer, {
-        contentType: 'image/webp',
-        upsert: true
-      });
-      if (error) {
-        // Fallback try folder name as bucket
+      const configuredBucket = process.env.SUPABASE_BUCKET;
+      if (configuredBucket) {
+        const { error } = await client.storage.from(configuredBucket).upload(`${folder}/${filename}`, webpBuffer, {
+          contentType: 'image/webp',
+          upsert: true
+        });
+        if (error) {
+          await client.storage.from(folder).upload(filename, webpBuffer, {
+            contentType: 'image/webp',
+            upsert: true
+          });
+        }
+      } else {
         await client.storage.from(folder).upload(filename, webpBuffer, {
           contentType: 'image/webp',
           upsert: true
@@ -114,7 +159,7 @@ async function processAndSaveWebp(buffer, folder = 'products') {
 async function processBase64Webp(base64Data, folder = 'products') {
   if (!base64Data || typeof base64Data !== 'string') return null;
 
-  const matches = base64Data.match(/^data:image\/([a-zA-Z0-9]+);base64,(.+)$/);
+  const matches = base64Data.match(/^data:image\/([a-zA-Z0-9+.-]+);base64,(.+)$/);
   const rawBase64 = matches ? matches[2] : base64Data;
   const buffer = Buffer.from(rawBase64, 'base64');
 
@@ -130,7 +175,7 @@ async function processBase64Document(base64Data, originalName = 'document.pdf', 
   let mimeType = 'application/pdf';
   let ext = 'pdf';
   if (originalName && originalName.includes('.')) {
-    ext = originalName.split('.').pop().toLowerCase();
+    ext = originalName.split('.').pop().toLowerCase().replace(/[^a-z0-9]/g, '') || 'pdf';
   }
 
   const mimeMatch = base64Data.match(/^data:([^;]+);base64,(.+)$/);
@@ -141,18 +186,35 @@ async function processBase64Document(base64Data, originalName = 'document.pdf', 
   }
 
   const buffer = Buffer.from(rawBase64, 'base64');
+  if (buffer.length > MAX_UPLOAD_BYTES) {
+    throw new Error('Uploaded document exceeds maximum 10MB limit');
+  }
+
   const filename = `${crypto.randomUUID()}.${ext}`;
 
-  saveToDiskCache(filename, buffer);
+  saveToDiskCache(folder, filename, buffer);
 
   const client = getSupabaseClient();
   if (client) {
     try {
-      const mainBucket = process.env.SUPABASE_BUCKET || 'innmotek-media';
-      await client.storage.from(mainBucket).upload(`${folder}/${filename}`, buffer, {
-        contentType: mimeType,
-        upsert: true
-      });
+      const configuredBucket = process.env.SUPABASE_BUCKET;
+      if (configuredBucket) {
+        const { error } = await client.storage.from(configuredBucket).upload(`${folder}/${filename}`, buffer, {
+          contentType: mimeType,
+          upsert: true
+        });
+        if (error) {
+          await client.storage.from(folder).upload(filename, buffer, {
+            contentType: mimeType,
+            upsert: true
+          });
+        }
+      } else {
+        await client.storage.from(folder).upload(filename, buffer, {
+          contentType: mimeType,
+          upsert: true
+        });
+      }
     } catch (e) {
       console.warn(`[upload.helper] Supabase document upload skipped:`, e.message);
     }
@@ -168,17 +230,18 @@ async function processBase64Document(base64Data, originalName = 'document.pdf', 
  * Purge asset from Supabase Storage and unlink local disk cache
  */
 async function deleteFromStorage(folder, filename) {
-  if (!filename) return;
-  const cleanFilename = filename.split('/').pop().split('?')[0];
-  if (!cleanFilename) return;
+  if (!filename || typeof filename !== 'string') return;
+  const cleanFilename = filename.split('/').pop().split('?')[0].trim();
+  if (!cleanFilename || cleanFilename === '[object Object]') return;
 
-  removeFromDiskCache(cleanFilename);
+  removeFromDiskCache(folder, cleanFilename);
 
   const client = getSupabaseClient();
   if (client) {
     try {
-      const mainBucket = process.env.SUPABASE_BUCKET || 'innmotek-media';
-      await client.storage.from(mainBucket).remove([`${folder}/${cleanFilename}`]);
+      if (process.env.SUPABASE_BUCKET) {
+        await client.storage.from(process.env.SUPABASE_BUCKET).remove([`${folder}/${cleanFilename}`]);
+      }
       await client.storage.from(folder).remove([cleanFilename]);
     } catch (err) {
       console.warn('[upload.helper] Failed to remove from Supabase:', err.message);
@@ -205,16 +268,20 @@ async function cleanSupabaseOrphans() {
       const rows = db.table(tbl).all();
       (rows || []).forEach(r => {
         registerActive(r.image);
-        registerActive(r.download);
         registerActive(r.icon);
+        extractFilenamesFromDownload(r.download).forEach(f => activeFiles.add(f));
       });
     } catch {}
   }
 
-  // Also check images table for product gallery
+  // Also check images, project_images, and catalogues tables
   try {
     const gallery = db.table('images').all();
     (gallery || []).forEach(g => registerActive(g.filename || g.image));
+    const projGallery = db.table('project_images').all();
+    (projGallery || []).forEach(g => registerActive(g.filename || g.image));
+    const cats = db.table('catalogues').all();
+    (cats || []).forEach(c => registerActive(c.file || c.filename || c.image));
   } catch {}
 
   const client = getSupabaseClient();
@@ -230,24 +297,50 @@ async function cleanSupabaseOrphans() {
     return report;
   }
 
-  const mainBucket = process.env.SUPABASE_BUCKET || 'innmotek-media';
-  for (const folder of tables) {
+  const folders = [...tables, 'catalogues'];
+
+  // 1. Scan configured main bucket folders (if any)
+  if (process.env.SUPABASE_BUCKET) {
+    const mainBucket = process.env.SUPABASE_BUCKET;
+    for (const folder of folders) {
+      try {
+        const { data: files, error } = await client.storage.from(mainBucket).list(folder, { limit: 1000 });
+        if (error) continue;
+
+        const orphans = (files || [])
+          .filter(f => f.name && !f.name.startsWith('.') && !activeFiles.has(f.name))
+          .map(f => `${folder}/${f.name}`);
+
+        if (orphans.length > 0) {
+          await client.storage.from(mainBucket).remove(orphans);
+          report.purgedCount += orphans.length;
+          report.purgedFiles.push(...orphans);
+          orphans.forEach(p => removeFromDiskCache(folder, p.split('/').pop()));
+        }
+      } catch (err) {
+        report.errors.push(`Error on ${mainBucket}/${folder}: ${err.message}`);
+      }
+    }
+  }
+
+  // 2. Scan per-folder buckets (default Innmotek Supabase layout)
+  for (const bucket of folders) {
     try {
-      const { data: files, error } = await client.storage.from(mainBucket).list(folder, { limit: 1000 });
+      const { data: files, error } = await client.storage.from(bucket).list('', { limit: 1000 });
       if (error) continue;
 
       const orphans = (files || [])
-        .filter(f => f.name && !f.name.startsWith('.') && !activeFiles.has(f.name))
-        .map(f => `${folder}/${f.name}`);
+        .filter(f => f.id && f.name && !f.name.startsWith('.') && !activeFiles.has(f.name))
+        .map(f => f.name);
 
       if (orphans.length > 0) {
-        await client.storage.from(mainBucket).remove(orphans);
+        await client.storage.from(bucket).remove(orphans);
         report.purgedCount += orphans.length;
-        report.purgedFiles.push(...orphans);
-        orphans.forEach(p => removeFromDiskCache(p.split('/').pop()));
+        report.purgedFiles.push(...orphans.map(f => `${bucket}/${f}`));
+        orphans.forEach(f => removeFromDiskCache(bucket, f));
       }
     } catch (err) {
-      report.errors.push(`Error on ${folder}: ${err.message}`);
+      report.errors.push(`Error on bucket ${bucket}: ${err.message}`);
     }
   }
 
@@ -260,5 +353,6 @@ module.exports = {
   processBase64Webp,
   processBase64Document,
   deleteFromStorage,
+  extractFilenamesFromDownload,
   cleanSupabaseOrphans
 };

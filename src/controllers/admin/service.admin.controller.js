@@ -12,7 +12,7 @@
 
 const db = require('../../config/database');
 const { getImageUrl } = require('../../config/storage');
-const { processBase64Webp } = require('../../helpers/upload.helper');
+const { processBase64Webp, deleteFromStorage } = require('../../helpers/upload.helper');
 const { sendSuccess, sendError } = require('../../helpers/response.helper');
 const { slugify } = require('../../helpers/slug.helper');
 
@@ -62,7 +62,8 @@ class ServiceAdminController {
 
       let filename = null;
       if (image_base64) {
-        filename = await processBase64Webp(image_base64, 'services');
+        const processed = await processBase64Webp(image_base64, 'services');
+        if (processed) filename = processed.filename;
       }
 
       const generatedSlug = slug
@@ -110,7 +111,13 @@ class ServiceAdminController {
 
       let filename = existing.image;
       if (image_base64) {
-        filename = await processBase64Webp(image_base64, 'services');
+        const processed = await processBase64Webp(image_base64, 'services');
+        if (processed) {
+          if (existing.image && existing.image !== processed.filename) {
+            deleteFromStorage('services', existing.image);
+          }
+          filename = processed.filename;
+        }
       }
 
       const updatedSlug = slug !== undefined
@@ -143,6 +150,10 @@ class ServiceAdminController {
       const id = req.params.id;
       const existing = db.table('services').find(id);
       if (!existing) return sendError(res, 'Service not found', 404);
+
+      if (existing.image) {
+        deleteFromStorage('services', existing.image);
+      }
 
       db.table('services').delete(id);
       return sendSuccess(res, 'message', 'Service deleted successfully');

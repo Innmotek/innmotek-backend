@@ -12,7 +12,7 @@
 
 const db = require('../../config/database');
 const { getImageUrl } = require('../../config/storage');
-const { processBase64Webp } = require('../../helpers/upload.helper');
+const { processBase64Webp, deleteFromStorage } = require('../../helpers/upload.helper');
 const { sendSuccess, sendError } = require('../../helpers/response.helper');
 const { slugify } = require('../../helpers/slug.helper');
 
@@ -68,7 +68,8 @@ class BlogAdminController {
 
       let filename = null;
       if (image_base64) {
-        filename = await processBase64Webp(image_base64, 'blogs');
+        const processed = await processBase64Webp(image_base64, 'blogs');
+        if (processed) filename = processed.filename;
       }
 
       const generatedSlug = slug
@@ -122,7 +123,13 @@ class BlogAdminController {
 
       let filename = existing.image;
       if (image_base64) {
-        filename = await processBase64Webp(image_base64, 'blogs');
+        const processed = await processBase64Webp(image_base64, 'blogs');
+        if (processed) {
+          if (existing.image && existing.image !== processed.filename) {
+            deleteFromStorage('blogs', existing.image);
+          }
+          filename = processed.filename;
+        }
       }
 
       const updatedSlug = slug !== undefined
@@ -157,6 +164,10 @@ class BlogAdminController {
       const id = req.params.id;
       const existing = db.table('blogs').find(id);
       if (!existing) return sendError(res, 'Blog post not found', 404);
+
+      if (existing.image) {
+        deleteFromStorage('blogs', existing.image);
+      }
 
       db.table('blogs').delete(id);
       return sendSuccess(res, 'message', 'Blog post deleted successfully');
