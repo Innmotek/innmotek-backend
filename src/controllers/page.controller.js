@@ -44,7 +44,8 @@ function show(req, res) {
       image: getImageUrl('pages', page.image),
       seo_title: page.seo_title || null,
       seo_keyword: page.seo_keyword || null,
-      seo_description: page.seo_description || null
+      seo_description: page.seo_description || null,
+      updated_at: page.updated_at || null
     };
 
     return sendSuccess(res, 'page', formattedPage);
